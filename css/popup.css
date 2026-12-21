@@ -35,6 +35,9 @@ body {
   overflow: hidden;
   margin-right: 0.2rem;
 }
+.panel-heading .name.autoName {
+  border-bottom: 1px dotted rgb(26 115 232 / 55%);
+}
 .panel .url,
 .panel .confirm {
   padding: 5px;
@@ -187,6 +190,10 @@ button,
 #filter #ext {
   display: flex;
   color: var(--text-color);
+}
+.hideFragmentsToggle {
+  white-space: nowrap;
+  margin: 0 0.5rem;
 }
 #filter div {
   margin-left: 5px;

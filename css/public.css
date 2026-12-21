@@ -181,6 +181,9 @@ button:disabled,
   img.play {
     content: url(../img/play-dark.png);
   }
+  img.locate {
+    content: url(../img/locate-dark.svg);
+  }
   img.download {
     content: url(../img/download-dark.svg);
   }

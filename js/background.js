@@ -36,7 +36,6 @@ if (G.umpSupport && !G.isFirefox) {
 let debounce = undefined;
 let debounceCount = 0;
 let debounceTime = 0;
-const reFilename = /filename="?([^"]+)"?/;
 
 G.deepSearchTemporarilyClose = null; // 深度搜索临时变量
 G.urlMap = new Map();   // url查重map
@@ -143,6 +142,7 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
     // 页面脚本传来的地址没有经过浏览器整理 可能带引号和尖括号 统一成标准的写法
     data.url = urlParsing.href;
     let [name, ext] = fileNameParse(urlParsing.pathname);
+    let nameSource = name ? "url" : "none";
 
     //正则匹配
     if (isRegex && !filter) {
@@ -187,12 +187,39 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
             if (filter == "break") { return; }
         }
         //查找附件
-        if (!filter && data.header?.attachment != undefined) {
-            const res = data.header.attachment.match(reFilename);
-            if (res && res[1]) {
-                [name, ext] = fileNameParse(decodeURIComponent(res[1]));
-                filter = CheckExtension(ext, 0);
+        if (data.header?.attachment != undefined) {
+            const attachmentName = parseContentDisposition(data.header.attachment);
+            if (attachmentName) {
+                const [attachmentFileName, attachmentExt] = fileNameParse(attachmentName);
+                if (attachmentFileName) {
+                    const attachmentBase = attachmentExt
+                        ? attachmentFileName.slice(0, -(attachmentExt.length + 1))
+                        : attachmentFileName;
+                    if (attachmentExt && (!ext || !G.Ext?.has(ext))) {
+                        ext = attachmentExt;
+                    }
+                    name = ext ? `${attachmentBase}.${ext}` : attachmentFileName;
+                    nameSource = "content-disposition";
+                }
+                if (!filter) { filter = CheckExtension(ext, 0); }
                 if (filter == "break") { return; }
+            }
+        }
+        // URL 只有哈希/UUID/通用名时 尝试从 title / filename 等查询参数恢复可读名称
+        if (!isRegex && isOpaqueMediaName(name, ext)) {
+            const queryName = getReadableQueryName(data.url);
+            if (queryName) {
+                const [queryFileName, queryExt] = fileNameParse(queryName);
+                if (queryFileName) {
+                    const queryBase = queryExt
+                        ? queryFileName.slice(0, -(queryExt.length + 1))
+                        : queryFileName;
+                    if (queryExt && (!ext || !G.Ext?.has(ext))) {
+                        ext = queryExt;
+                    }
+                    name = ext ? `${queryBase}.${ext}` : queryFileName;
+                    nameSource = "query";
+                }
             }
         }
         //放过类型为media的资源
@@ -263,6 +290,8 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
         }
         const info = {
             name: name,
+            rawName: name,
+            nameSource: nameSource,
             url: data.url,
             size: data.header?.size,
             ext: ext,
@@ -371,6 +400,156 @@ function save(tabId) {
 }
 
 /**
+ * 切换并聚焦资源所在的标签页 从预览页发起定位时让用户直接看到高亮
+ * @param {Number} tabId
+ * @returns {Promise}
+ */
+function activateLocateTab(tabId) {
+    return new Promise(function (resolve) {
+        chrome.tabs.get(tabId, function (tab) {
+            if (chrome.runtime.lastError || !tab) {
+                resolve();
+                return;
+            }
+            if (tab.active) {
+                resolve();
+                return;
+            }
+            chrome.tabs.update(tabId, { active: true }, function () {
+                if (chrome.runtime.lastError) {
+                    resolve();
+                    return;
+                }
+                if (tab.windowId) {
+                    chrome.windows.update(tab.windowId, { focused: true }, function () {
+                        if (chrome.runtime.lastError) { resolve(); return; }
+                        resolve();
+                    });
+                    return;
+                }
+                resolve();
+            });
+        });
+    });
+}
+
+function sendLocateToFrame(tabId, frameId, message) {
+    return new Promise(function (resolve) {
+        chrome.tabs.sendMessage(tabId, message, { frameId: frameId }, function (response) {
+            if (chrome.runtime.lastError) {
+                resolve({ status: "unavailable", error: chrome.runtime.lastError.message });
+                return;
+            }
+            resolve(response || { status: "not_found", mediaCount: 0 });
+        });
+    });
+}
+
+function getLocateFrames(tabId) {
+    return new Promise(function (resolve) {
+        chrome.webNavigation.getAllFrames({ tabId: tabId }, function (frames) {
+            if (chrome.runtime.lastError || !Array.isArray(frames) || !frames.length) {
+                resolve([{ frameId: 0 }]);
+                return;
+            }
+            resolve(frames);
+        });
+    });
+}
+
+/**
+ * 在当前标签页的各个 frame 中定位资源
+ * 先用 probe 只做匹配 找到唯一结果后再 commit；没有唯一结果时进入页面点击绑定
+ * @param {Number} tabId
+ * @param {Object} item
+ * @returns {Promise<Object>}
+ */
+async function locateMediaInTab(tabId, item) {
+    await activateLocateTab(tabId);
+    const frames = await getLocateFrames(tabId);
+    let frameIds = frames.map(frame => frame.frameId);
+    if (Number.isInteger(item.frameId) && frameIds.includes(item.frameId)) {
+        frameIds = [item.frameId, ...frameIds.filter(frameId => frameId != item.frameId)];
+    }
+    const resource = {
+        requestId: item.requestId,
+        url: item.url,
+        getTime: item.getTime,
+        frameId: item.frameId,
+        ext: item.ext,
+        type: item.type
+    };
+    const baseMessage = { Message: "catCatchLocateMedia", resource: resource };
+    const probeResults = [];
+    for (const frameId of frameIds) {
+        const result = await sendLocateToFrame(tabId, frameId, { ...baseMessage, phase: "probe" });
+        probeResults.push({ frameId: frameId, result: result });
+    }
+
+    const confidenceRank = { pinned: 4, exact: 3, inferred: 2 };
+    const matched = probeResults
+        .filter(entry => entry.result?.status == "matched")
+        .sort((a, b) => {
+            const rank = (confidenceRank[b.result.confidence] || 0) - (confidenceRank[a.result.confidence] || 0);
+            return rank || (b.result.score || 0) - (a.result.score || 0);
+        });
+    let crossFrameAmbiguous = [];
+    if (matched.length) {
+        const bestRank = confidenceRank[matched[0].result.confidence] || 0;
+        crossFrameAmbiguous = matched.filter(entry => (confidenceRank[entry.result.confidence] || 0) == bestRank);
+        if (Number.isInteger(item.frameId)) {
+            const preferredMatch = crossFrameAmbiguous.find(entry => entry.frameId === item.frameId);
+            if (preferredMatch) {
+                crossFrameAmbiguous = [preferredMatch];
+            }
+        }
+        if (crossFrameAmbiguous.length == 1) {
+            const target = crossFrameAmbiguous[0];
+            const committed = await sendLocateToFrame(tabId, target.frameId, {
+                ...baseMessage,
+                phase: "commit",
+                mediaKey: target.result.mediaKey,
+                confidence: target.result.confidence
+            });
+            if (committed?.status == "located") {
+                return committed;
+            }
+        }
+    }
+
+    const ambiguous = probeResults
+        .filter(entry => entry.result?.status == "ambiguous")
+        .sort((a, b) => pickTargetCompare(a, b, item.frameId));
+    const withMedia = probeResults
+        .filter(entry => (entry.result?.mediaCount || 0) > 0)
+        .sort((a, b) => pickTargetCompare(a, b, item.frameId));
+    const pickTarget = crossFrameAmbiguous.length > 1
+        ? crossFrameAmbiguous.sort((a, b) => pickTargetCompare(a, b, item.frameId))[0]
+        : ambiguous[0] || withMedia[0];
+    if (!pickTarget) {
+        if (probeResults.length && probeResults.every(entry => entry.result?.status == "unavailable")) {
+            return { status: "unavailable" };
+        }
+        return { status: "not_found" };
+    }
+    const picking = await sendLocateToFrame(tabId, pickTarget.frameId, {
+        ...baseMessage,
+        phase: "pick"
+    });
+    return picking?.status == "picking" ? picking : { status: "not_found" };
+}
+
+function pickTargetCompare(a, b, preferredFrameId) {
+    if (Number.isInteger(preferredFrameId)) {
+        const aPreferred = a.frameId === preferredFrameId ? 1 : 0;
+        const bPreferred = b.frameId === preferredFrameId ? 1 : 0;
+        if (aPreferred != bPreferred) { return bPreferred - aPreferred; }
+    }
+    return (b.result?.score || 0) - (a.result?.score || 0)
+        || (b.result?.mediaCount || 0) - (a.result?.mediaCount || 0);
+}
+
+/**
  * 监听 扩展 message 事件
  */
 chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
@@ -381,6 +560,49 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
     }
     // 以下检查是否有 tabId 不存在使用当前标签
     Message.tabId = Message.tabId ?? G.tabId;
+
+    // 在页面中定位资源并高亮对应播放器
+    if (Message.Message == "locateMedia") {
+        const tabId = Message.tabId;
+        if (!tabId || tabId < 0) {
+            sendResponse({ status: "unavailable" });
+            return true;
+        }
+        const list = Array.isArray(cacheData[tabId]) ? cacheData[tabId] : [];
+        let item = list.find(entry => entry.requestId === Message.requestId);
+        if (!item && Message.url) {
+            const sameUrl = list.filter(entry => entry.url === Message.url);
+            item = sameUrl.find(entry =>
+                (Message.getTime === undefined || entry.getTime === Message.getTime) &&
+                (Message.frameId === undefined || Message.frameId === null || entry.frameId === Message.frameId)
+            ) || sameUrl[0];
+        }
+        if (item) {
+            item = { ...item };
+        } else if (Message.url) {
+            item = {
+                requestId: Message.requestId,
+                url: Message.url,
+                getTime: Message.getTime,
+                frameId: Message.frameId,
+                ext: Message.ext,
+                type: Message.type
+            };
+        } else {
+            sendResponse({ status: "not_found" });
+            return true;
+        }
+        if (Message.requestId !== undefined && Message.requestId !== null) {
+            item.requestId = Message.requestId;
+        }
+        if (Message.getTime !== undefined) { item.getTime = Message.getTime; }
+        if (Message.frameId !== undefined && Message.frameId !== null) { item.frameId = Message.frameId; }
+        locateMediaInTab(tabId, item).then(sendResponse).catch(function (error) {
+            console.log(error);
+            sendResponse({ status: "unavailable" });
+        });
+        return true;
+    }
 
     // 从缓存中保存数据到本地
     if (Message.Message == "pushData") {
@@ -962,10 +1184,11 @@ function plainText(text) {
  * @returns {Array}
  */
 function fileNameParse(pathname) {
-    let fileName = decodeURI(pathname.split("/").pop());
-    let ext = fileName.split(".");
-    ext = ext.length == 1 ? undefined : plainText(ext.pop().toLowerCase());
-    return [fileName, ext ? ext : undefined];
+    const raw = String(pathname || "").split(/[\\/]/).pop();
+    const fileName = normalizeMediaName(raw);
+    const dot = fileName.lastIndexOf(".");
+    const ext = dot > 0 ? plainText(fileName.slice(dot + 1).toLowerCase()) : undefined;
+    return [fileName, ext || undefined];
 }
 
 /**

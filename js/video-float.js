@@ -183,6 +183,7 @@
             background-color: var(--background-color-two); cursor: pointer;
         }
         .name { flex: auto; min-width: 0; margin-right: 3px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--text-color); }
+        .name.autoName { border-bottom: 1px dotted rgb(26 115 232 / 55%); }
         .bold { font-weight: bold; }
         .size { flex: none; font-weight: bold; color: var(--size-color); white-space: nowrap; }
         .panel-heading .icon { margin-left: 3px; }
@@ -907,8 +908,8 @@
         heading.appendChild(row.checkbox);
 
         item.isRegex && heading.appendChild(img("regex", "regex", i18n("regexTitle")));
-        const name = h("span", item.parsing || item.isRegex ? "name bold" : "name", item.name);
-        name.title = item.name;
+        const name = h("span", `${item.parsing || item.isRegex ? "name bold" : "name"}${item.isOpaqueName ? " autoName" : ""}`, item.displayName || item.name);
+        name.title = `${item.rawName || item.name}\n${item.url}`;
         heading.appendChild(name);
         const size = sizeText(item);
         if (size || item.capture) {

@@ -295,8 +295,322 @@ function stringModify(str, text) {
  * @returns {String}
  */
 function decodeName(name) {
-    try { name = decodeURIComponent(name); } catch (e) { }
-    return stringModify(name);
+    return stringModify(normalizeMediaName(name));
+}
+
+const CP1252_UNICODE_TO_BYTE = {
+    0x20AC: 0x80, 0x201A: 0x82, 0x0192: 0x83, 0x201E: 0x84, 0x2026: 0x85,
+    0x2020: 0x86, 0x2021: 0x87, 0x02C6: 0x88, 0x2030: 0x89, 0x0160: 0x8A,
+    0x2039: 0x8B, 0x0152: 0x8C, 0x017D: 0x8E, 0x2018: 0x91, 0x2019: 0x92,
+    0x201C: 0x93, 0x201D: 0x94, 0x2022: 0x95, 0x2013: 0x96, 0x2014: 0x97,
+    0x02DC: 0x98, 0x2122: 0x99, 0x0161: 0x9A, 0x203A: 0x9B, 0x0153: 0x9C,
+    0x017E: 0x9E, 0x0178: 0x9F
+};
+
+/**
+ * 修复 UTF-8 被错误按 Latin-1 / Windows-1252 解码后的乱码
+ * 只在每个字符都能还原成字节且严格通过 UTF-8 解码时替换 避免误伤正常文件名
+ * @param {String} text
+ * @returns {String}
+ */
+function restoreUtf8Mojibake(text) {
+    if (!text || typeof text !== "string") { return text; }
+    if (!/[^\x00-\x7f]/.test(text)) { return text; }
+    const bytes = [];
+    for (const char of text) {
+        const code = char.codePointAt(0);
+        if (code <= 0xFF) {
+            bytes.push(code);
+        } else if (CP1252_UNICODE_TO_BYTE[code] !== undefined) {
+            bytes.push(CP1252_UNICODE_TO_BYTE[code]);
+        } else {
+            return text;
+        }
+    }
+    try {
+        const decoded = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes));
+        return decoded && decoded !== text ? decoded : text;
+    } catch (e) {
+        return text;
+    }
+}
+
+/**
+ * 统一解码媒体名称中的百分号编码和常见乱码 返回纯文本
+ * @param {String} value
+ * @returns {String}
+ */
+function normalizeMediaName(value) {
+    if (typeof value !== "string") { return ""; }
+    let text = value.trim();
+    if (!text) { return ""; }
+    if (/%[0-9a-f]{2}/i.test(text)) {
+        try { text = decodeURIComponent(text); } catch (e) { }
+    }
+    text = restoreUtf8Mojibake(text);
+    return text.replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+}
+
+/**
+ * 解析 Content-Disposition 中的文件名 支持 RFC 5987 filename*
+ * @param {String} value
+ * @returns {String}
+ */
+function parseContentDisposition(value) {
+    if (typeof value !== "string" || !value) { return ""; }
+    const parts = [];
+    let start = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let i = 0; i < value.length; i++) {
+        const char = value[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (char === "\\" && quoted) {
+            escaped = true;
+        } else if (char === '"') {
+            quoted = !quoted;
+        } else if (char === ";" && !quoted) {
+            parts.push(value.slice(start, i));
+            start = i + 1;
+        }
+    }
+    parts.push(value.slice(start));
+
+    const params = new Map();
+    for (const part of parts.slice(1)) {
+        const index = part.indexOf("=");
+        if (index < 1) { continue; }
+        const key = part.slice(0, index).trim().toLowerCase();
+        let param = part.slice(index + 1).trim();
+        if (param.startsWith('"') && param.endsWith('"')) {
+            param = param.slice(1, -1).replace(/\\(.)/g, "$1");
+        }
+        params.set(key, param);
+    }
+
+    const extended = params.get("filename*");
+    if (extended) {
+        const match = /^([^']*)'[^']*'(.*)$/.exec(extended);
+        const charset = (match?.[1] || "utf-8").trim() || "utf-8";
+        const encoded = match ? match[2] : extended;
+        try {
+            const bytes = [];
+            for (let i = 0; i < encoded.length; i++) {
+                if (encoded[i] === "%" && /^[0-9a-f]{2}$/i.test(encoded.slice(i + 1, i + 3))) {
+                    bytes.push(parseInt(encoded.slice(i + 1, i + 3), 16));
+                    i += 2;
+                } else {
+                    bytes.push(encoded.charCodeAt(i) & 0xFF);
+                }
+            }
+            const decoded = new TextDecoder(charset, { fatal: false }).decode(Uint8Array.from(bytes));
+            if (decoded) {
+                return normalizeMediaName(decoded).split(/[\\/]/).pop().trim();
+            }
+        } catch (e) {
+            try {
+                return normalizeMediaName(decodeURIComponent(encoded)).split(/[\\/]/).pop().trim();
+            } catch (err) { }
+        }
+    }
+
+    const fallback = params.get("filename");
+    return fallback ? normalizeMediaName(fallback).split(/[\\/]/).pop().trim() : "";
+}
+
+/**
+ * 从 URL 查询参数中提取明确提供了可读标题的资源名
+ * @param {String} url
+ * @returns {String}
+ */
+function getReadableQueryName(url) {
+    try {
+        const params = new URL(url).searchParams;
+        const keys = ["filename", "file_name", "name", "title", "video_name", "media_name"];
+        for (const key of keys) {
+            const value = normalizeMediaName(params.get(key) || "");
+            if (value.length < 2 || value.length > 160) { continue; }
+            if (!isOpaqueMediaName(value)) { return value; }
+        }
+    } catch (e) { }
+    return "";
+}
+
+/**
+ * 判断名称是否只是哈希、UUID、随机串或 CDN 通用名 没有足够语义供用户识别
+ * @param {String} name
+ * @param {String} ext
+ * @returns {Boolean}
+ */
+function isOpaqueMediaName(name, ext = "") {
+    let text = normalizeMediaName(name).split(/[?#]/)[0].trim();
+    if (!text) { return true; }
+    const suffix = ext ? `.${String(ext).toLowerCase()}` : "";
+    if (suffix && text.toLowerCase().endsWith(suffix)) {
+        text = text.slice(0, -suffix.length);
+    } else {
+        const lastDot = text.lastIndexOf(".");
+        if (lastDot > 0) { text = text.slice(0, lastDot); }
+    }
+    text = text.trim();
+    if (!text) { return true; }
+    if (/^(?:index|playlist|master|manifest|chunk|segment|seg|init|frag|part)(?:[._ -]?(?:\d+|video|audio))?$/i.test(text)) {
+        return true;
+    }
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text)) {
+        return true;
+    }
+    const compact = text.replace(/[_\-\s.]+/g, "");
+    if (/^\d{4,}$/.test(compact) || /^[0-9a-f]{16,}$/i.test(compact)) { return true; }
+    if (compact.length >= 11 && /^[A-Za-z0-9_-]+$/.test(text)) {
+        const words = text.split(/[_\-\s.]+/)
+            .flatMap(part => part.split(/(?<=[a-z0-9])(?=[A-Z])/))
+            .filter(word => /^[A-Z]?[a-z]{2,}(?:\d+)?$/.test(word));
+        const wordChars = words.reduce((total, word) => total + word.length, 0);
+        if (words.length >= 2 && wordChars >= compact.length * 0.72) { return false; }
+        const uniqueRatio = new Set(compact).size / compact.length;
+        const hasUpper = /[A-Z]/.test(compact);
+        const hasLower = /[a-z]/.test(compact);
+        const hasDigit = /\d/.test(compact);
+        let caseChanges = 0;
+        let lastCase;
+        for (const char of compact) {
+            if (!/[A-Za-z]/.test(char)) { continue; }
+            const upper = char == char.toUpperCase();
+            if (lastCase !== undefined && upper !== lastCase) { caseChanges++; }
+            lastCase = upper;
+        }
+        if (hasUpper && hasLower && hasDigit &&
+            uniqueRatio >= 0.78 && caseChanges >= 4) {
+            return true;
+        }
+        if (hasUpper && hasLower && hasDigit && /[_-]/.test(text) &&
+            uniqueRatio >= 0.9 && caseChanges >= 2) {
+            return true;
+        }
+        if (hasUpper && hasLower && !hasDigit &&
+            uniqueRatio >= 0.78 && caseChanges >= 6) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 判断资源是否为 HLS / DASH 的媒体分片
+ * @param {Object} data
+ * @returns {Boolean}
+ */
+function isMediaFragment(data) {
+    return ["ts", "m4s", "m4f"].includes(String(data?.ext || "").toLowerCase());
+}
+
+/**
+ * 判断资源是否可以定位到页面中的播放器
+ * @param {Object} data
+ * @returns {Boolean}
+ */
+function isLocatorMediaData(data) {
+    const ext = String(data?.ext || "").toLowerCase();
+    const type = String(data?.type || "").toLowerCase();
+    if (type.startsWith("video/") || type.startsWith("audio/") || type == "media") {
+        return true;
+    }
+    if (ext == "m3u8" || ext == "m3u" || ext == "mpd") { return true; }
+    return [
+        "mp4", "webm", "flv", "mov", "mkv", "mpeg", "avi", "wmv", "ogv", "ts", "m4s", "m4f", "3gp",
+        "mp3", "wav", "m4a", "aac", "ogg", "opus", "weba", "flac"
+    ].includes(ext);
+}
+
+/**
+ * 获取用于展示的媒体类型名称
+ * @param {Object} data
+ * @returns {String}
+ */
+function getMediaKindLabel(data) {
+    const ext = String(data?.ext || "").toLowerCase();
+    const type = String(data?.type || "").toLowerCase();
+    if (ext === "m3u8" || ext === "m3u" || type.includes("mpegurl")) { return "M3U8"; }
+    if (ext === "mpd" || type.includes("dash+xml")) { return "MPD"; }
+    if (type.startsWith("audio/") || ["mp3", "wav", "m4a", "aac", "ogg", "opus", "weba", "flac"].includes(ext)) {
+        return typeof i18n === "function" ? (i18n("audio") || "Audio") : "Audio";
+    }
+    if (type.startsWith("video/") || ["mp4", "webm", "flv", "mov", "mkv", "ts", "m4s", "m4f", "mpeg", "avi", "wmv", "ogv"].includes(ext)) {
+        return typeof i18n === "function" ? (i18n("video") || "Video") : "Video";
+    }
+    return ext ? ext.toUpperCase() : (typeof i18n === "function" ? (i18n("media") || "Media") : "Media");
+}
+
+/**
+ * 生成面向用户的资源名称
+ * 有可读真名时保留真名 哈希/随机/通用文件名则回退到"页面标题 · 类型 #序号"
+ * @param {Object} data
+ * @param {Number} index 从 1 开始的资源序号
+ * @returns {{text: String, opaque: Boolean, rawName: String}}
+ */
+function getMediaDisplayName(data, index = 0) {
+    const rawName = normalizeMediaName(data?.rawName || data?.name || "");
+    if (rawName && !isOpaqueMediaName(rawName, data?.ext)) {
+        return { text: rawName, opaque: false, rawName };
+    }
+    const pageTitle = normalizeMediaName(data?._title || data?.title || "").replace(/^NULL$/i, "");
+    const shortTitle = pageTitle.length > 28 ? `${pageTitle.slice(0, 26)}…` : pageTitle;
+    const fallbackTitle = shortTitle || (typeof i18n === "function" ? (i18n("media") || "Media") : "Media");
+    const ordinal = Number.isInteger(index) && index > 0 ? ` #${index}` : "";
+    return {
+        text: `${fallbackTitle} · ${getMediaKindLabel(data)}${ordinal}`,
+        opaque: true,
+        rawName: rawName || `${getMediaKindLabel(data)}${ordinal}`.trim()
+    };
+}
+
+/**
+ * 汇总资源可搜索文本 供列表过滤匹配可读名称、原始文件名、页面标题和 URL
+ * @param {Object} data
+ * @returns {String}
+ */
+function getMediaSearchText(data) {
+    return [
+        data?.rawName,
+        data?.name,
+        data?.displayName,
+        data?._title,
+        data?.title,
+        data?.url,
+        data?.type,
+        data?.ext
+    ].filter(Boolean).join("\n");
+}
+
+/**
+ * 请求后台在当前标签页中定位资源并高亮对应播放器
+ * @param {Object} data 资源对象
+ * @param {Number} tabId 目标标签页
+ * @returns {Promise<Object>}
+ */
+function locateMediaOnPage(data, tabId = data?.tabId ?? G.tabId) {
+    return new Promise(function (resolve) {
+        chrome.runtime.sendMessage({
+            Message: "locateMedia",
+            tabId: tabId,
+            requestId: data?.requestId,
+            url: data?.url,
+            getTime: data?.getTime,
+            frameId: data?.frameId,
+            ext: data?.ext,
+            type: data?.type
+        }, function (result) {
+            if (chrome.runtime.lastError) {
+                resolve({ status: "unavailable", message: chrome.runtime.lastError.message });
+                return;
+            }
+            resolve(result || { status: "not_found" });
+        });
+    });
 }
 
 /**

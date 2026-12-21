@@ -1091,5 +1091,38 @@
         "content": "$2"
       }
     }
+  },
+  "media": {
+    "message": "媒體"
+  },
+  "hideFragments": {
+    "message": "隱藏分片"
+  },
+  "locateMedia": {
+    "message": "在頁面定位"
+  },
+  "locatingMedia": {
+    "message": "正在頁面定位…"
+  },
+  "locatedMedia": {
+    "message": "已在頁面定位"
+  },
+  "locatedInferred": {
+    "message": "已定位（自動關聯）"
+  },
+  "locatePicking": {
+    "message": "請在頁面點擊目標影片完成關聯"
+  },
+  "locateSelectHint": {
+    "message": "請捲動查找並點擊頁面上的目標影片。按 Esc 取消。"
+  },
+  "locateNotFound": {
+    "message": "頁面中沒有找到對應的播放器"
+  },
+  "locateUnavailable": {
+    "message": "目前頁面無法定位"
+  },
+  "locatedBound": {
+    "message": "已關聯並高亮所選影片"
   }
 }

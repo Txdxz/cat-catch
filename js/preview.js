@@ -15,6 +15,7 @@ class FilePreview {
 
         this.showTitle = false; // 是否显示标题
         this.deleteDuplicateFilenames = false; // 是否删除重复文件名
+        this.hideFragments = true; // 是否隐藏媒体分片
 
         this._tabId = -1; // 当前标签ID
         this.currentRange = null; // 当前显示范围
@@ -154,6 +155,11 @@ class FilePreview {
         document.querySelector('#deleteDuplicateFilenames').addEventListener('change', (e) => {
             (chrome.storage.session ?? chrome.storage.local).set({ previewDeleteDuplicateFilenames: e.target.checked });
             this.deleteDuplicateFilenames = e.target.checked;
+            this.updateFileList();
+        });
+        document.querySelector('#hideFragments').addEventListener('change', (e) => {
+            this.hideFragments = e.target.checked;
+            chrome.storage.sync.set({ hideFragments: this.hideFragments });
             this.updateFileList();
         });
         // aria2
@@ -344,6 +350,23 @@ class FilePreview {
         });
     }
     /**
+     * 在源标签页定位资源并高亮对应播放器
+     * @param {Object} item 文件对象
+     */
+    async locateItem(item) {
+        this.alert(i18n("locatingMedia"), 1500);
+        const result = await locateMediaOnPage(item, this._tabId);
+        if (result.status == "located") {
+            this.alert(i18n(result.confidence == "inferred" ? "locatedInferred" : "locatedMedia"), 2200);
+        } else if (result.status == "picking") {
+            this.alert(i18n("locatePicking"), 3000);
+        } else if (result.status == "unavailable") {
+            this.alert(i18n("locateUnavailable"), 2500);
+        } else {
+            this.alert(i18n("locateNotFound"), 2500);
+        }
+    }
+    /**
      * 更新文件列表
      */
     updateFileList() {
@@ -360,6 +383,9 @@ class FilePreview {
                 return true;
             });
         }
+        if (this.hideFragments) {
+            this.fileItems = this.fileItems.filter(item => !item.isFragment);
+        }
 
         // 获取勾选扩展
         const selectedExts = Array.from(document.querySelectorAll('input[name="ext"]:checked'))
@@ -372,7 +398,7 @@ class FilePreview {
         // 应用 正则 and 扩展过滤
         this.fileItems = this.fileItems.filter(item =>
             selectedExts.includes(item.ext) && selectedTyps.includes(item.type) &&
-            (!this.regexFilters || this.regexFilters.test(item.url))
+            (!this.regexFilters || this.regexFilters.test(getMediaSearchText(item)))
         );
         // 排序
         const order = document.querySelector('input[name="sortOrder"]:checked').value === 'asc' ? 1 : -1;
@@ -480,7 +506,7 @@ class FilePreview {
         item.html.className = 'file-item';
         item.html.innerHTML = `
             <div class="file-title ${this.showTitle ? "" : "hide"}">${item.title}</div>
-            <div class="file-name">${item.group && G.showGroup ? `[${item.group}] ` : ""}${item.name}</div>
+            <div class="file-name ${item.isOpaqueName ? "autoName" : ""}">${item.group && G.showGroup ? `[${item.group}] ` : ""}${escapeHtml(item.displayName || item.name)}</div>
             <div class="preview-container">
                 <img src="${item.favIconUrl || 'img/icon.png'}" class="preview-image icon">
             </div>
@@ -538,6 +564,18 @@ class FilePreview {
 
         // 添加一些图标 和 事件
         const actions = item.html.querySelector('.actions');
+
+        if (isLocatorMediaData(item)) {
+            const locate = document.createElement('img');
+            locate.src = 'img/locate.svg';
+            locate.className = 'icon locate';
+            locate.title = i18n.locateMedia;
+            locate.addEventListener('click', (event) => {
+                event.stopPropagation();
+                this.locateItem(item);
+            });
+            actions.prepend(locate);
+        }
 
         if (isM3U8(item)) {
             const m3u8 = document.createElement('img');
@@ -643,6 +681,8 @@ class FilePreview {
             document.querySelector('#deleteDuplicateFilenames').checked = true;
             this.deleteDuplicateFilenames = true;
         }
+        this.hideFragments = G.hideFragments !== false;
+        document.querySelector('#hideFragments').checked = this.hideFragments;
         const previewSort = sessionStorage.getItem("previewSort");
         const previewOrder = sessionStorage.getItem("previewOrder");
         document.querySelectorAll(".sort-options input").forEach(input => {
@@ -668,11 +708,16 @@ class FilePreview {
      * 修整数据
      * @param {Object} data 数据
      */
-    trimData(data) {
+    trimData(data, index = 0) {
         data._title = data.title;
+        data.rawName = normalizeMediaName(data.rawName || data.name || "");
         data.title = stringModify(data.title);
 
         data.name = isEmpty(data.name) ? data.title + '.' + data.ext : decodeName(data.name);
+        const readable = getMediaDisplayName(data, index);
+        data.displayName = readable.text;
+        data.isOpaqueName = readable.opaque;
+        data.isFragment = isMediaFragment(data);
 
         Object.defineProperty(data, "pageDOM", {
             get: () => { return this.sourcePageDOM; }
@@ -711,7 +756,7 @@ class FilePreview {
         if (this.currentRange) {
             this.originalItems = this.originalItems.slice(this.currentRange.start, this.currentRange.end ?? this.originalItems.length);
         }
-        this.originalItems = this.originalItems.map(data => this.trimData(data));
+        this.originalItems = this.originalItems.map((data, index) => this.trimData(data, index + 1));
         this.fileItems = [...this.originalItems];
         setHeaders(this.fileItems, null, this.tab.id);
 

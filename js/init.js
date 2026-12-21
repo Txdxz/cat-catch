@@ -178,6 +178,7 @@ G.OptionLists = {
     iframeFFmpeg: false,    // 潜入在线ffmpeg
     contextMenus: false,    // 右键菜单
     reverse: false, // 倒叙排序
+    hideFragments: true, // 列表默认隐藏 HLS/DASH 媒体分片
 
     showGroup: true, // 显示分组
     groupTime: 120, // 分组时间间隔，单位毫秒

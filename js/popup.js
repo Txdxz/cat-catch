@@ -53,16 +53,64 @@ chrome.downloads.onChanged.addListener(function (item) {
 });
 // 复选框状态 点击返回或者全选后 影响新加入的资源 复选框勾选状态
 let checkboxState = true;
+// 默认隐藏 ts/m4s 等媒体分片 避免大量分片淹没可播放的媒体
+let hideFragments = true;
+let activeRegexFilter = null;
+
+function refreshPopupRowVisibility(data) {
+  const show = filterExt.get(data.ext) !== false &&
+    !data._duplicateHidden &&
+    (!hideFragments || !data.isFragment) &&
+    (!activeRegexFilter || activeRegexFilter.test(getMediaSearchText(data)));
+  if (!show) {
+    if (!data._filteredOut) { data._checkedBeforeFilter = data.checked; }
+    data._filteredOut = true;
+    data.html.hide();
+    data.checked = false;
+    return false;
+  }
+  data.html.show();
+  if (data._filteredOut) {
+    data._filteredOut = false;
+    data.checked = data._checkedBeforeFilter !== false;
+  }
+  return true;
+}
+
+function setPopupRowChecked(data, checked) {
+  data.checked = checked;
+  if (data._filteredOut) { data._checkedBeforeFilter = checked; }
+}
+
+async function locateResource(data) {
+  Tips(i18n("locatingMedia"), 1500);
+  const result = await locateMediaOnPage(data, data.tabId);
+  if (result.status == "located") {
+    Tips(i18n(result.confidence == "inferred" ? "locatedInferred" : "locatedMedia"), 2200);
+  } else if (result.status == "picking") {
+    Tips(i18n("locatePicking"), 3000);
+  } else if (result.status == "unavailable") {
+    Tips(i18n("locateUnavailable"), 2500);
+  } else {
+    Tips(i18n("locateNotFound"), 2500);
+  }
+  return result;
+}
 
 // 生成资源DOM
-function AddMedia(data, currentTab = true) {
+function AddMedia(data, currentTab = true, displayIndex = 0) {
   data._title = data.title;
+  data.rawName = normalizeMediaName(data.rawName || data.name || "");
   data.title = stringModify(data.title);
   //文件名
   data.name = isEmpty(data.name) ? data.title + '.' + data.ext : decodeName(data.name);
-  //截取文件名长度
-  let trimName = data.name;
-  if (data.name && data.name.length >= 50 && !_tabId) {
+  const readable = getMediaDisplayName(data, displayIndex);
+  data.displayName = readable.text;
+  data.isOpaqueName = readable.opaque;
+  data.isFragment = isMediaFragment(data);
+  //截取展示名称长度
+  let trimName = data.displayName;
+  if (trimName && trimName.length >= 50 && !_tabId) {
     trimName = trimName.substr(0, 20) + '...' + trimName.substr(-30);
   }
   // 添加页面DOM引用
@@ -118,8 +166,9 @@ function AddMedia(data, currentTab = true) {
                 ${G.ShowWebIco ? `<img class="favicon ${!data.favIconUrl ? "faviconFlag" : ""}" requestId="${data.requestId}" src="${data.favIconUrl}"/>` : ""}
                 <img src="img/regex.png" class="regex ${data.isRegex ? "" : "hide"}" title="${i18n.regexTitle}"/>
                 <span class="group">${data.group && G.showGroup ? `[${data.group}]` : ""}</span>
-                <span class="name ${data.parsing || data.isRegex || data.tabId == -1 ? "bold" : ""}">${trimName}</span>
+                <span class="name ${data.isOpaqueName ? "autoName" : ""} ${data.parsing || data.isRegex || data.tabId == -1 ? "bold" : ""}">${escapeHtml(trimName)}</span>
                 <span class="size ${data.size ? "" : "hide"}">${data.size}</span>
+                ${isLocatorMediaData(data) ? `<img src="img/locate.svg" class="icon locate" id="locate" title="${i18n.locateMedia}"/>` : ""}
                 <img src="img/copy.png" class="icon copy" id="copy" title="${i18n.copy}"/>
                 <img src="img/parsing.png" class="icon parsing ${data.parsing ? "" : "hide"}" id="parsing" data-type="${data.parsing}" title="${i18n.parser}"/>
                 <img src="img/play.png" class="icon play ${data.isPlay ? "" : "hide"}" id="play" title="${i18n.preview}"/>
@@ -152,6 +201,15 @@ function AddMedia(data, currentTab = true) {
   data.urlPanel = data.html.find(".url");
   data.urlPanelShow = false;
   data.panelHeading = data.html.find(".panel-heading");
+  data.html.find(".name").attr("title", `${readable.rawName || data.name}\n${data.url}`);
+  const $locate = data.html.find("#locate");
+  if ($locate.length) {
+    $locate.click(async function (event) {
+      event.stopPropagation();
+      await locateResource(data);
+      return false;
+    });
+  }
   data.panelHeading.click(function (event) {
     data.urlPanelShow = !data.urlPanelShow;
     const mediaInfo = data.html.find("#mediaInfo");
@@ -492,13 +550,7 @@ function AddMedia(data, currentTab = true) {
     html.click(function () {
       filterExt.set(this.id, html.find("input").prop("checked"));
       getAllData().forEach(function (value) {
-        if (filterExt.get(value.ext)) {
-          value.checked = true;
-          value.html.show();
-        } else {
-          value.checked = false;
-          value.html.hide();
-        }
+        refreshPopupRowVisibility(value);
       });
 
       $filter_ext.find("input:checked").length ? $tips.hide() : $tips.html(i18n.noData).show();
@@ -506,11 +558,11 @@ function AddMedia(data, currentTab = true) {
     $filter_ext.append(html);
   }
   // 如果被筛选出去 直接隐藏
-  if (!filterExt.get(data.ext) || duplicateFilenamesSet?.has(data.name)) {
-    data.html.hide();
-    data.html.find("input").prop("checked", false);
+  if (duplicateFilenamesSet) {
+    data._duplicateHidden = duplicateFilenamesSet.has(data.name);
+    duplicateFilenamesSet.add(data.name);
   }
-  duplicateFilenamesSet && duplicateFilenamesSet.add(data.name);
+  refreshPopupRowVisibility(data);
 
   return data.html;
 }
@@ -571,9 +623,10 @@ $('#allTab').click(function () {
     if (!data) { return; }
     for (let key in data) {
       if (key == G.tabId) { continue; }
+      const startIndex = allCount;
       allCount += data[key].length;
       for (let i = 0; i < data[key].length; i++) {
-        $all[G.reverse ? 'prepend' : 'append'](AddMedia(data[key][i], false));
+        $all[G.reverse ? 'prepend' : 'append'](AddMedia(data[key][i], false, startIndex + i + 1));
       }
     }
     allCount && $allMediaList.append($all);
@@ -652,6 +705,7 @@ $('#AllSelect, #invertSelection').click(function () {
     checkboxState = true;
   }
   getData().forEach(function (data) {
+    if (data._filteredOut || data.html.is(":hidden")) { return; }
     data.checked = checked ? checked : !data.checked;
   });
   mergeDownButton();
@@ -703,39 +757,49 @@ $("#regularText").bind('keypress', function (event) {
     $tips.hide();
     const input = $(this).val();
     if (input == "") {
+      activeRegexFilter = null;
       getData().forEach(function (data) {
-        data.checked = true;
-        data.html.show();
+        refreshPopupRowVisibility(data);
       });
+      UItoggle();
       return;
     }
-    const regex = new RegExp($(this).val());
+    let regex;
+    try {
+      regex = new RegExp(input);
+    } catch (e) {
+      $tips.html(i18n("noMatch")).show();
+      return;
+    }
+    activeRegexFilter = regex;
     let remainingCount = 0;
     getData().forEach(function (data) {
-      data.checked = true;
-      data.html.show();
-      if (!regex.test(data.url)) {
-        data.checked = false;
-        data.html.hide();
-        return;
-      }
-      remainingCount++;
+      const matched = regex.test(getMediaSearchText(data));
+      if (matched) { setPopupRowChecked(data, true); }
+      if (refreshPopupRowVisibility(data)) { remainingCount++; }
     });
     remainingCount === 0 && $tips.html(i18n.noData).show();
+    mergeDownButton();
     $("#filter").hide();
   }
+});
+
+$("#filter-hideFragments").change(function () {
+  hideFragments = this.checked;
+  chrome.storage.sync.set({ hideFragments: hideFragments });
+  getData().forEach(function (data) {
+    refreshPopupRowVisibility(data);
+  });
+  UItoggle();
 });
 
 // 删除重复文件名
 $("#filter-duplicateFilenames, #features-duplicateFilenames").click(function () {
   duplicateFilenamesSet = new Set();
   getData().forEach(function (value) {
-    if (duplicateFilenamesSet.has(value.name)) {
-      value.html.hide();
-      value.checked = false;
-      return;
-    }
+    value._duplicateHidden = duplicateFilenamesSet.has(value.name);
     duplicateFilenamesSet.add(value.name);
+    refreshPopupRowVisibility(value);
   });
   $("#filter").hide();
   mergeDownButton();
@@ -906,6 +970,8 @@ const interval = setInterval(async function () {
     $("#down").css("justify-content", "center").find("button").css("margin-left", "5px");
     _type == "window" && $("#currentPage").show();
   }
+  hideFragments = G.hideFragments !== false;
+  $("#filter-hideFragments").prop("checked", hideFragments);
 
   // 获取页面DOM
   if (G.getHtmlDOM) {
@@ -978,7 +1044,7 @@ const interval = setInterval(async function () {
           // 【最优匹配判断】：如果 next1 和 next2 也能成组，且它们的时间差更小
           // 说明 next1 应该和 next2 结合，当前项 current 应当被跳过（单列）
           if (match2 && diff2 < diff1) {
-            $current[G.reverse ? "prepend" : "append"](AddMedia(current));
+            $current[G.reverse ? "prepend" : "append"](AddMedia(current, true, i + 1));
             i++; // 当前项未成组，游标只前进 1 步
             continue;
           } else {
@@ -987,20 +1053,20 @@ const interval = setInterval(async function () {
             next1.group = group;
             group++;
 
-            $current[G.reverse ? "prepend" : "append"](AddMedia(current));
-            $current[G.reverse ? "prepend" : "append"](AddMedia(next1));
+            $current[G.reverse ? "prepend" : "append"](AddMedia(current, true, i + 1));
+            $current[G.reverse ? "prepend" : "append"](AddMedia(next1, true, i + 2));
             i += 2; // 两项成功分组，游标前进 2 步
             continue;
           }
         } else {
           // current 和 next1 无法成组，直接渲染 current
-          $current[G.reverse ? "prepend" : "append"](AddMedia(current));
+          $current[G.reverse ? "prepend" : "append"](AddMedia(current, true, i + 1));
           i++; // 游标前进 1 步
         }
       }
     } else {
-      data.forEach(item => {
-        $current[G.reverse ? "prepend" : "append"](AddMedia(item));
+      data.forEach((item, index) => {
+        $current[G.reverse ? "prepend" : "append"](AddMedia(item, true, index + 1));
       });
     }
 
@@ -1012,7 +1078,9 @@ const interval = setInterval(async function () {
     if (!Message.Message || !Message.data) { return; }
     // 添加资源
     if (Message.Message == "popupAddData") {
-      const html = AddMedia(Message.data, Message.data.tabId == G.tabId);
+      const currentTab = Message.data.tabId == G.tabId;
+      const displayIndex = currentTab ? currentCount + 1 : allCount + 1;
+      const html = AddMedia(Message.data, currentTab, displayIndex);
       if (Message.data.tabId == G.tabId) {
         !currentCount && $mediaList.append($current);
         currentCount++;
@@ -1216,7 +1284,11 @@ function Tips(text, delay = 200) {
 */
 function UItoggle() {
   const size = getData().size;
-  size > 0 ? $tips.hide() : $tips.show().html(i18n.noData);
+  let visibleSize = 0;
+  getData().forEach(function (data) {
+    if (!data._filteredOut) { visibleSize++; }
+  });
+  visibleSize > 0 ? $tips.hide() : $tips.show().html(i18n.noData);
   $currentCount.text(currentCount ? `[${currentCount}]` : "");
   $allCount.text(allCount ? `[${allCount}]` : "");
   const id = $('.TabShow').attr("id");
@@ -1290,7 +1362,7 @@ function getCheckedData() {
   const checkedData = [];
   let maxSize = 0;
   getData().forEach(function (data) {
-    if (data.checked) {
+    if (data.checked && !data._filteredOut) {
       const size = data._size ?? 0;
       maxSize = size > maxSize ? size : maxSize;
       checkedData.push(data);

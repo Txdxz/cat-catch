@@ -1091,5 +1091,38 @@
         "content": "$2"
       }
     }
+  },
+  "media": {
+    "message": "Media"
+  },
+  "hideFragments": {
+    "message": "Hide fragments"
+  },
+  "locateMedia": {
+    "message": "Locate on page"
+  },
+  "locatingMedia": {
+    "message": "Locating on page..."
+  },
+  "locatedMedia": {
+    "message": "Located on page"
+  },
+  "locatedInferred": {
+    "message": "Located (inferred match)"
+  },
+  "locatePicking": {
+    "message": "Click the target video on the page to link it"
+  },
+  "locateSelectHint": {
+    "message": "Scroll to find and click the target video on the page. Press Esc to cancel."
+  },
+  "locateNotFound": {
+    "message": "No matching player was found on this page"
+  },
+  "locateUnavailable": {
+    "message": "Cannot locate on this page"
+  },
+  "locatedBound": {
+    "message": "Linked and highlighted the selected video"
   }
 }

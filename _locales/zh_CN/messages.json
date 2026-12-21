@@ -1091,5 +1091,38 @@
         "content": "$2"
       }
     }
+  },
+  "media": {
+    "message": "媒体"
+  },
+  "hideFragments": {
+    "message": "隐藏分片"
+  },
+  "locateMedia": {
+    "message": "在页面定位"
+  },
+  "locatingMedia": {
+    "message": "正在页面定位…"
+  },
+  "locatedMedia": {
+    "message": "已在页面定位"
+  },
+  "locatedInferred": {
+    "message": "已定位（自动关联）"
+  },
+  "locatePicking": {
+    "message": "请在页面点击目标视频完成关联"
+  },
+  "locateSelectHint": {
+    "message": "请滚动查找并点击页面上的目标视频。按 Esc 取消。"
+  },
+  "locateNotFound": {
+    "message": "页面中没有找到对应的播放器"
+  },
+  "locateUnavailable": {
+    "message": "当前页面无法定位"
+  },
+  "locatedBound": {
+    "message": "已关联并高亮所选视频"
   }
 }

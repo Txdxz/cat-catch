@@ -108,6 +108,9 @@ function videoFloatGetData(sender) {
     const list = cacheData[tabId].filter(item => item.frameId === frameId || (frameId === 0 && !(item.frameId > 0)));
     result.total = list.length;
     result.data = list.slice(-VIDEO_FLOAT_MAX).map(function (item) {
+        const fullIndex = cacheData[tabId].indexOf(item) + 1;
+        const rawName = normalizeMediaName(item.rawName || item.name || "");
+        const displayName = getMediaDisplayName({ ...item, _title: item.title }, fullIndex);
         let name = item.name;
         if (isEmpty(name)) {
             name = (item.title ?? "NULL") + "." + item.ext;
@@ -118,6 +121,9 @@ function videoFloatGetData(sender) {
             requestId: item.requestId,
             url: item.url,
             name: name,
+            rawName: rawName,
+            displayName: displayName.text,
+            isOpaqueName: displayName.opaque,
             ext: item.ext,
             type: item.type,
             size: item.size,

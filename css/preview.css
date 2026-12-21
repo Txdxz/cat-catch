@@ -93,6 +93,9 @@ input[type="checkbox"] {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.file-name.autoName {
+  border-bottom: 1px dotted rgb(26 115 232 / 55%);
+}
 
 /* 预览容器 */
 .preview-container {
